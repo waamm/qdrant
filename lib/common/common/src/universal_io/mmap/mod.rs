@@ -1,6 +1,6 @@
 mod pipeline;
 
-use std::borrow::Cow;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, slice};
@@ -10,6 +10,7 @@ use memmap2::MmapRaw;
 use self::pipeline::{BorrowedMmapReadPipeline, OwnedMmapReadPipeline};
 use super::traits::UniversalReadFileOps;
 use super::*;
+use crate::aligned_buf::ACow;
 use crate::generic_consts::AccessPattern;
 use crate::mmap::{Advice, AdviceSetting, MULTI_MMAP_IS_SUPPORTED, Madviseable as _};
 
@@ -47,10 +48,10 @@ impl UniversalReadFileOps for MmapFile {
 }
 
 impl UniversalRead for MmapFile {
-    type BorrowedReadPipeline<'a, T, U>
-        = BorrowedMmapReadPipeline<'a, T, U>
+    type BorrowedReadPipeline<'a, U>
+        = BorrowedMmapReadPipeline<'a, U>
     where
-        T: bytemuck::Pod,
+        Self: 'a,
         U: UserData;
 
     type OwnedReadPipeline<T, U>
@@ -116,10 +117,10 @@ impl UniversalRead for MmapFile {
         Ok(mmap)
     }
 
-    fn read<P: AccessPattern, T: bytemuck::Pod>(&self, range: ReadRange) -> Result<Cow<'_, [T]>> {
+    fn read_bytes<P: AccessPattern>(&self, range: Range<u64>, _align: usize) -> Result<ACow<'_>> {
         let mmap = self.as_bytes::<P>();
-        let items = read(mmap, range)?;
-        Ok(Cow::Borrowed(items))
+        let bytes = read_bytes(mmap, range)?;
+        Ok(ACow::Borrowed(bytes))
     }
 
     fn len<T>(&self) -> Result<u64> {
@@ -144,7 +145,6 @@ impl UniversalRead for MmapFile {
         UniversalKind::Mmap
     }
 }
-
 impl UniversalWrite for MmapFile {
     fn write<T: bytemuck::Pod>(&mut self, byte_offset: ByteOffset, items: &[T]) -> Result<()> {
         let mmap = self.as_bytes_mut();
@@ -284,29 +284,14 @@ impl MmapFile {
 }
 
 #[inline]
-pub(super) fn read<T>(bytes: &[u8], range: ReadRange) -> Result<&[T]>
-where
-    T: bytemuck::Pod,
-{
-    let ReadRange {
-        byte_offset,
-        length: items,
-    } = range;
-
-    let start = byte_offset as usize;
-    let end = start + size_of::<T>() * items as usize;
-
-    let bytes = bytes
-        .get(start..end)
+fn read_bytes(bytes: &[u8], range: Range<u64>) -> Result<&[u8]> {
+    bytes
+        .get(range.start as usize..range.end as usize)
         .ok_or_else(|| UniversalIoError::OutOfBounds {
-            start: start as _,
-            end: end as _,
-            elements: bytes.len() / size_of::<T>(),
-        })?;
-
-    // `bytemuck::cast_slice` checks that `bytes` size and alignment match `T` requirements
-    let items = bytemuck::cast_slice(bytes);
-    Ok(items)
+            start: range.start,
+            end: range.end,
+            elements: bytes.len(),
+        })
 }
 
 #[inline]

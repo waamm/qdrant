@@ -1,26 +1,26 @@
 use std::borrow::Cow;
 use std::mem::ManuallyDrop;
+use std::ops::Range;
 
 use ::io_uring::types::Fd;
 
 use super::pool::IO_URING_QUEUE_LENGTH;
 use super::{IoUringFile, IoUringRuntime};
+use crate::aligned_buf::ACow;
 use crate::generic_consts::AccessPattern;
 use crate::universal_io::{
     BorrowedReadPipeline, OwnedReadPipeline, ReadRange, Result, UniversalIoError, UserData,
 };
 
-pub struct BorrowedIoUringPipeline<'file, T, U>
+pub struct BorrowedIoUringPipeline<'file, U>
 where
-    T: bytemuck::Pod,
     U: UserData,
 {
-    inner: IoUringPipelineInner<'file, T, U>,
+    inner: IoUringPipelineInner<'file, U>,
 }
 
-impl<'file, T, U> BorrowedReadPipeline<'file, T, U> for BorrowedIoUringPipeline<'file, T, U>
+impl<'file, U> BorrowedReadPipeline<'file, U> for BorrowedIoUringPipeline<'file, U>
 where
-    T: bytemuck::Pod,
     U: UserData,
 {
     type File = IoUringFile;
@@ -39,17 +39,18 @@ where
         &mut self,
         user_data: U,
         file: &'file IoUringFile,
-        range: ReadRange,
+        range: Range<u64>,
+        align: usize,
     ) -> Result<()> {
         // Safety: `file.fd()` doesn't outlive the inner pipeline because of
         // `'file` lifetime.
         unsafe {
             self.inner
-                .schedule(user_data, file.fd(), file.direct_io, range)
+                .schedule(user_data, file.fd(), file.direct_io, range, align)
         }
     }
 
-    fn wait(&mut self) -> Result<Option<(U, Cow<'file, [T]>)>> {
+    fn wait(&mut self) -> Result<Option<(U, ACow<'file>)>> {
         self.inner.wait()
     }
 }
@@ -60,7 +61,8 @@ where
     U: UserData,
 {
     file: ManuallyDrop<IoUringFile>,
-    inner: ManuallyDrop<IoUringPipelineInner<'static, T, U>>,
+    inner: ManuallyDrop<IoUringPipelineInner<'static, U>>,
+    phantom: std::marker::PhantomData<T>,
 }
 
 impl<T, U> OwnedReadPipeline<T, U> for OwnedIoUringPipeline<T, U>
@@ -75,6 +77,7 @@ where
         Ok(Self {
             file: ManuallyDrop::new(file),
             inner: ManuallyDrop::new(inner),
+            phantom: std::marker::PhantomData,
         })
     }
 
@@ -88,14 +91,23 @@ where
     {
         // Safety: `self.file.fd()` doesn't outlive the inner pipeline because
         // of explicit drop order in `impl Drop`.
+        let byte_range = range.byte_offset..range.byte_offset + range.length;
         unsafe {
-            self.inner
-                .schedule(user_data, self.file.fd(), self.file.direct_io, range)
+            self.inner.schedule(
+                user_data,
+                self.file.fd(),
+                self.file.direct_io,
+                byte_range,
+                align_of::<T>(),
+            )
         }
     }
 
     fn wait(&mut self) -> Result<Option<(U, Cow<'_, [T]>)>> {
-        self.inner.wait()
+        let Some((user_data, acow)) = self.inner.wait()? else {
+            return Ok(None);
+        };
+        Ok(Some((user_data, acow.try_cast_bytemuck().unwrap())))
     }
 }
 
@@ -106,25 +118,27 @@ where
 {
     fn drop(&mut self) {
         // Drop `inner` before `file`.
-        let Self { file, inner } = self;
+        let Self {
+            file,
+            inner,
+            phantom: _,
+        } = self;
         let file: IoUringFile = unsafe { ManuallyDrop::take(file) };
-        let inner: IoUringPipelineInner<_, _> = unsafe { ManuallyDrop::take(inner) };
+        let inner: IoUringPipelineInner<_> = unsafe { ManuallyDrop::take(inner) };
         drop(inner);
         drop(file);
     }
 }
 
-struct IoUringPipelineInner<'file, T, U>
+struct IoUringPipelineInner<'file, U>
 where
-    T: bytemuck::Pod,
     U: UserData,
 {
-    runtime: IoUringRuntime<'file, T, U>,
+    runtime: IoUringRuntime<'file, U>,
 }
 
-impl<'file, T, U> IoUringPipelineInner<'file, T, U>
+impl<'file, U> IoUringPipelineInner<'file, U>
 where
-    T: bytemuck::Pod,
     U: UserData,
 {
     fn new() -> Result<Self> {
@@ -146,7 +160,8 @@ where
         user_data: U,
         fd: Fd,
         direct_io: bool,
-        range: ReadRange,
+        range: Range<u64>,
+        align: usize,
     ) -> Result<()> {
         let mut squeue = self.runtime.io_uring.submission();
 
@@ -154,7 +169,7 @@ where
             return Err(UniversalIoError::QueueIsFull);
         }
 
-        let entry = self.runtime.state.read(user_data, fd, range, direct_io);
+        let entry = self.runtime.state.read(user_data, fd, range, align, direct_io);
 
         unsafe {
             squeue.push(&entry).expect("submission queue is not full");
@@ -163,7 +178,7 @@ where
         Ok(())
     }
 
-    fn wait(&mut self) -> Result<Option<(U, Cow<'file, [T]>)>> {
+    fn wait(&mut self) -> Result<Option<(U, ACow<'file>)>> {
         let next = self.runtime.completed().next();
 
         let enqueued = self.runtime.enqueued();
@@ -179,6 +194,6 @@ where
         };
 
         let (user_data, resp) = result?;
-        Ok(Some((user_data, Cow::Owned(resp.expect_read()))))
+        Ok(Some((user_data, ACow::Owned(resp.expect_read()))))
     }
 }

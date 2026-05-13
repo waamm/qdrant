@@ -1,18 +1,16 @@
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 
 use super::{BorrowedReadPipeline, OwnedReadPipeline, UniversalReadFileOps, UserData};
+use crate::aligned_buf::ACow;
 use crate::generic_consts::{AccessPattern, Sequential};
 use crate::universal_io::{OpenOptions, ReadRange, Result, UniversalKind};
 
-/// Interface for accessing files in a universal way, abstracting away possible
-/// implementations, such as memory map, io_uring, DIRECTIO, S3, etc.
-#[expect(clippy::len_without_is_empty)]
 pub trait UniversalRead: UniversalReadFileOps {
-    type BorrowedReadPipeline<'file, T, U>: BorrowedReadPipeline<'file, T, U, File = Self>
+    type BorrowedReadPipeline<'file, U>: BorrowedReadPipeline<'file, U, File = Self>
     where
         Self: 'file,
-        T: bytemuck::Pod,
         U: UserData;
 
     type OwnedReadPipeline<T, U>: OwnedReadPipeline<T, U, File = Self>
@@ -23,7 +21,13 @@ pub trait UniversalRead: UniversalReadFileOps {
     fn open(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self>;
 
     /// Prefer [`read_batch`] if you need high performance.
-    fn read<P: AccessPattern, T: bytemuck::Pod>(&self, range: ReadRange) -> Result<Cow<'_, [T]>>;
+    #[inline]
+    fn read<P: AccessPattern, T: bytemuck::Pod>(&self, range: ReadRange) -> Result<Cow<'_, [T]>> {
+        let bytes = self.read_bytes::<P>(range.as_byte_range::<T>(), align_of::<T>())?;
+        Ok(bytes.try_cast_bytemuck().unwrap())
+    }
+
+    fn read_bytes<P: AccessPattern>(&self, range: Range<u64>, align: usize) -> Result<ACow<'_>>;
 
     /// Read the entire file in one logical access.
     ///
@@ -116,7 +120,7 @@ pub trait UniversalRead: UniversalReadFileOps {
         U: UserData,
         Self: 'a,
     {
-        let mut pipeline = Self::BorrowedReadPipeline::<'a, T, U>::new()?;
+        let mut pipeline = Self::BorrowedReadPipeline::<'a, U>::new()?;
         let mut reads = reads.into_iter();
 
         let iter = std::iter::from_fn(move || {
@@ -124,13 +128,13 @@ pub trait UniversalRead: UniversalReadFileOps {
                 && let Some(read) = reads.next()
             {
                 let (user_data, file, range) = read;
-
-                if let Err(err) = pipeline.schedule::<P>(user_data, file, range) {
+                let range = range.as_byte_range::<T>();
+                if let Err(err) = pipeline.schedule::<P>(user_data, file, range, align_of::<T>()) {
                     return Some(Err(err));
                 }
             }
 
-            pipeline.wait().transpose()
+            pipeline.wait_bytemuck().transpose()
         });
 
         Ok(iter)

@@ -19,13 +19,14 @@
 //! can be adjusted later if needed.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
+use crate::aligned_buf::ACow;
 use crate::generic_consts::AccessPattern;
 use crate::universal_io::{ReadRange, Result, UserData};
 
-pub trait BorrowedReadPipeline<'file, T, U>: Sized
+pub trait BorrowedReadPipeline<'file, U>: Sized
 where
-    T: bytemuck::Pod,
     U: UserData,
 {
     type File: 'file;
@@ -41,20 +42,25 @@ where
     ///
     /// Should be called only when [`UniversalReadPipeline::can_schedule()`] is
     /// `true`. Returns [`UniversalIoError::QueueIsFull`] otherwise.
-    ///
-    /// [`UniversalIoError::QueueIsFull`]: crate::universal_io::UniversalIoError::QueueIsFull
-    fn schedule<P>(
+    fn schedule<P: AccessPattern>(
         &mut self,
         user_data: U,
         file: &'file Self::File,
-        range: ReadRange,
-    ) -> Result<()>
-    where
-        P: AccessPattern;
+        range: Range<u64>,
+        align: usize,
+    ) -> Result<()>;
 
     /// Block until any of the scheduled operations is completed and consume its
     /// result.
-    fn wait(&mut self) -> Result<Option<(U, Cow<'file, [T]>)>>;
+    fn wait(&mut self) -> Result<Option<(U, ACow<'file>)>>;
+
+    #[inline]
+    fn wait_bytemuck<T: bytemuck::Pod>(&mut self) -> Result<Option<(U, Cow<'file, [T]>)>> {
+        let Some((user_data, bytes)) = self.wait()? else {
+            return Ok(None);
+        };
+        Ok(Some((user_data, bytes.try_cast_bytemuck().unwrap())))
+    }
 }
 
 pub trait OwnedReadPipeline<T, U>: Sized

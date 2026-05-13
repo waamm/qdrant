@@ -1,18 +1,19 @@
 use std::borrow::Cow;
+use std::ops::Range;
 
-use super::{MmapFile, read};
+use super::{MmapFile, read_bytes};
+use crate::aligned_buf::ACow;
 use crate::generic_consts::{AccessPattern, Random, Sequential};
 use crate::universal_io::{
     BorrowedReadPipeline, OwnedReadPipeline, ReadRange, Result, UniversalIoError, UserData,
 };
 
-pub struct BorrowedMmapReadPipeline<'file, T, U> {
-    result: Option<(U, &'file [T])>,
+pub struct BorrowedMmapReadPipeline<'file, U> {
+    result: Option<(U, &'file [u8])>,
 }
 
-impl<'file, T, U> BorrowedReadPipeline<'file, T, U> for BorrowedMmapReadPipeline<'file, T, U>
+impl<'file, U> BorrowedReadPipeline<'file, U> for BorrowedMmapReadPipeline<'file, U>
 where
-    T: bytemuck::Pod,
     U: UserData,
 {
     type File = MmapFile;
@@ -25,21 +26,24 @@ where
         self.result.is_none()
     }
 
-    fn schedule<P>(&mut self, user_data: U, file: &'file MmapFile, range: ReadRange) -> Result<()>
-    where
-        P: AccessPattern,
-    {
+    fn schedule<P: AccessPattern>(
+        &mut self,
+        user_data: U,
+        file: &'file MmapFile,
+        range: Range<u64>,
+        _align: usize,
+    ) -> Result<()> {
         if self.result.is_some() {
             return Err(UniversalIoError::QueueIsFull);
         }
 
-        self.result = Some((user_data, read(file.as_bytes::<P>(), range)?));
+        self.result = Some((user_data, read_bytes(file.as_bytes::<P>(), range)?));
         Ok(())
     }
 
-    fn wait(&mut self) -> Result<Option<(U, Cow<'file, [T]>)>> {
+    fn wait(&mut self) -> Result<Option<(U, ACow<'file>)>> {
         let result = self.result.take();
-        Ok(result.map(|(user_data, items)| (user_data, Cow::Borrowed(items))))
+        Ok(result.map(|(user_data, bytes)| (user_data, ACow::Borrowed(bytes))))
     }
 }
 
@@ -88,6 +92,8 @@ where
         } else {
             self.file.as_bytes::<Random>()
         };
-        Ok(Some((user_data, Cow::Borrowed(read::<T>(bytes, range)?))))
+        let byte_range = range.as_byte_range::<T>();
+        let slice = read_bytes(bytes, byte_range)?;
+        Ok(Some((user_data, Cow::Borrowed(bytemuck::cast_slice(slice)))))
     }
 }

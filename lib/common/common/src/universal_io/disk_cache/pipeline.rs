@@ -1,23 +1,23 @@
 use std::borrow::Cow;
+use std::ops::Range;
 
 use super::CachedSlice;
+use crate::aligned_buf::ACow;
 use crate::generic_consts::{AccessPattern, Random};
 use crate::universal_io::{
     BorrowedReadPipeline, OwnedReadPipeline, ReadRange, Result, UniversalIoError, UniversalRead,
     UserData,
 };
 
-pub struct BorrowedDiskCacheReadPipeline<'file, T, U>
+pub struct BorrowedDiskCacheReadPipeline<'file, U>
 where
-    T: bytemuck::Pod,
     U: UserData,
 {
-    result: Option<(U, Cow<'file, [T]>)>,
+    result: Option<(U, ACow<'file>)>,
 }
 
-impl<'file, T, U> BorrowedReadPipeline<'file, T, U> for BorrowedDiskCacheReadPipeline<'file, T, U>
+impl<'file, U> BorrowedReadPipeline<'file, U> for BorrowedDiskCacheReadPipeline<'file, U>
 where
-    T: bytemuck::Pod,
     U: UserData,
 {
     type File = CachedSlice;
@@ -34,7 +34,8 @@ where
         &mut self,
         user_data: U,
         file: &'file CachedSlice,
-        range: ReadRange,
+        range: Range<u64>,
+        align: usize,
     ) -> Result<()>
     where
         P: AccessPattern,
@@ -43,12 +44,12 @@ where
             return Err(UniversalIoError::QueueIsFull);
         }
 
-        // FIXME: This is a temporary stub implementation.
-        self.result = Some((user_data, file.read::<Random, T>(range)?));
+        let byte_range = range.start as usize..range.end as usize;
+        self.result = Some((user_data, file.get_range_bytes(byte_range, align)?));
         Ok(())
     }
 
-    fn wait(&mut self) -> Result<Option<(U, Cow<'file, [T]>)>> {
+    fn wait(&mut self) -> Result<Option<(U, ACow<'file>)>> {
         Ok(self.result.take())
     }
 }

@@ -1,13 +1,15 @@
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use bytemuck::TransparentWrapper;
 
-use super::{BorrowedWrappedReadPipeline, OwnedWrappedReadPipeline};
-use crate::generic_consts::AccessPattern;
-use crate::universal_io::{
+use super::super::{
     OpenOptions, ReadRange, Result, UniversalKind, UniversalRead, UniversalReadFileOps, UserData,
 };
+use super::{BorrowedWrappedReadPipeline, OwnedWrappedReadPipeline};
+use crate::aligned_buf::ACow;
+use crate::generic_consts::AccessPattern;
 
 #[derive(Debug, TransparentWrapper)]
 #[repr(transparent)]
@@ -32,11 +34,10 @@ impl<S> UniversalRead for ReadOnly<S>
 where
     S: UniversalRead,
 {
-    type BorrowedReadPipeline<'file, T, U>
-        = BorrowedWrappedReadPipeline<'file, Self, S::BorrowedReadPipeline<'file, T, U>>
+    type BorrowedReadPipeline<'file, U>
+        = BorrowedWrappedReadPipeline<'file, Self, S::BorrowedReadPipeline<'file, U>>
     where
         Self: 'file,
-        T: bytemuck::Pod,
         U: UserData;
 
     type OwnedReadPipeline<T, U>
@@ -55,6 +56,11 @@ where
     #[inline]
     fn read<P: AccessPattern, T: bytemuck::Pod>(&self, range: ReadRange) -> Result<Cow<'_, [T]>> {
         self.0.read::<P, T>(range)
+    }
+
+    #[inline]
+    fn read_bytes<P: AccessPattern>(&self, range: Range<u64>, align: usize) -> Result<ACow<'_>> {
+        self.0.read_bytes::<P>(range, align)
     }
 
     #[inline]
