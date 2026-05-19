@@ -11,6 +11,7 @@ pub enum UniversalKind {
     Mmap,
     IoUring,
     DiskCache,
+    S3,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
