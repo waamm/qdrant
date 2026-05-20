@@ -12,6 +12,8 @@ pub enum UniversalKind {
     IoUring,
     DiskCache,
     S3,
+    Gcs,
+    Azure,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
