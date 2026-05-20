@@ -3810,6 +3810,7 @@ dependencies = [
 name = "io_bridge_object_store"
 version = "0.0.0"
 dependencies = [
+ "ahash",
  "bytemuck",
  "bytes",
  "common",
