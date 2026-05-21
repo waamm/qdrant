@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use api::rest::{VectorOutput, VectorStructOutput};
 use common::counter::hardware_accumulator::HwMeasurementAcc;
 use common::types::{DetailsLevel, TelemetryDetail};
-use segment::types::{VectorNameBuf, WithPayloadInterface, WithVector};
+use segment::types::{PointIdType, VectorNameBuf, WithPayloadInterface, WithVector};
 use shard::scroll::ScrollRequestInternal;
 
 use super::op::canonical_sparse;
@@ -61,14 +61,22 @@ fn named_output_to_model(
     out
 }
 
+/// Returns `(extra, missing)` — the ids in `actual` but not in `expected`, and vice versa.
+/// Both lists are sorted for deterministic output (used by the trace writer and by the
+/// size-mismatch panic in `assert_matches_model`).
+pub(super) fn id_diff(actual: &Model, expected: &Model) -> (Vec<PointIdType>, Vec<PointIdType>) {
+    let actual_ids: ahash::AHashSet<_> = actual.keys().copied().collect();
+    let expected_ids: ahash::AHashSet<_> = expected.keys().copied().collect();
+    let mut extra: Vec<_> = actual_ids.difference(&expected_ids).copied().collect();
+    let mut missing: Vec<_> = expected_ids.difference(&actual_ids).copied().collect();
+    extra.sort();
+    missing.sort();
+    (extra, missing)
+}
+
 pub(super) fn assert_matches_model(actual: &Model, expected: &Model, ctx: &str) {
     if actual.len() != expected.len() {
-        let actual_ids: ahash::AHashSet<_> = actual.keys().copied().collect();
-        let expected_ids: ahash::AHashSet<_> = expected.keys().copied().collect();
-        let mut extra: Vec<_> = actual_ids.difference(&expected_ids).copied().collect();
-        let mut missing: Vec<_> = expected_ids.difference(&actual_ids).copied().collect();
-        extra.sort();
-        missing.sort();
+        let (extra, missing) = id_diff(actual, expected);
         panic!(
             "{ctx}: collection has {} points, model has {}; \
              extra in collection (not in model): {extra:?}; \
@@ -117,6 +125,43 @@ pub(super) async fn run_summary(collection: &Collection) -> (usize, usize) {
         optimized += local.total_optimized_points;
     }
     (segments, optimized)
+}
+
+/// Drain every local shard's update worker queue.
+///
+/// After `Collection::load`, `load_from_wal` queues WAL entries past
+/// `applied_seq + APPLIED_SEQ_SAVE_INTERVAL` to the update worker without a
+/// callback (`local_shard/mod.rs:867-877`). This is **intentional**: in
+/// production it makes `Collection::load` return quickly, with the tail of
+/// the WAL applied in the background as the service warms up.
+///
+/// The soak's verification path scrolls immediately after reopen and asserts
+/// against the model, so it has to explicitly wait for that background queue
+/// to drain — otherwise the scroll sees segment state from before those
+/// deferred ops have been applied (recent upserts appear missing, recent
+/// deletes appear un-applied).
+///
+/// Send a `Plunger` to each local shard's update worker and wait for the
+/// ack. The update queue is FIFO, so an ack means every op queued before the
+/// plunger has been applied to in-memory segment state.
+pub(super) async fn wait_for_pending_updates(collection: &Collection) {
+    let receivers = {
+        let holder = collection.shards_holder.read().await;
+        let mut receivers = Vec::with_capacity(holder.all_shards().count());
+        for replica_set in holder.all_shards() {
+            if let Some(rx) = replica_set
+                .plunge_local_async()
+                .await
+                .expect("plunge_local_async failed")
+            {
+                receivers.push(rx);
+            }
+        }
+        receivers
+    };
+    for rx in receivers {
+        rx.await.expect("plunger callback dropped");
+    }
 }
 
 pub(super) async fn wait_for_optimizer(collection: &Collection) {
