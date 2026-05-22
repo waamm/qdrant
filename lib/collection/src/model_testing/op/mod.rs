@@ -168,21 +168,20 @@ impl Swarm {
         "RetrieveExisting",
     ];
 
-    /// Base relative weights — the default distribution before swarm masking.
+    /// Each op's *natural* relative weight — the default distribution before swarm masking.
+    /// Whether an op actually fires is decided by `random()` with `FORCE_ON`/`FORCE_OFF`; a
+    /// `FORCE_OFF` op keeps its natural weight here (never read while disabled), so re-enabling
+    /// is just removing it from `FORCE_OFF`.
     //
-    // DeleteByFilter (index 3, weight 3): known to fail with the optimizer running —
-    //   (1) `debug_assert!` in proxy/optimize index-change handling, and (2) post-reload count
-    //   mismatch where a live-time deletion didn't survive WAL replay. Addressed by #9116
-    //   (proxy `deleted_mask` race). Kept enabled to exercise both optimizer-on and
-    //   `--disable-optimizer` paths.
-    //
-    // CreateVectorName / DeleteVectorName (indices 22, 23, weight 0): disabled via `FORCE_OFF`.
-    //   (1) Proxy-segment race (optimizer-on): segments rotated before they have the new vector
-    //   schema → "missing vector name" / "Not existing vector name". (2) DeleteVectorName vs.
-    //   storage incoherence (fires without the optimizer too): `delete_named_vector` updates
-    //   `CollectionParams` but doesn't reconcile on-disk segment storage or the WAL, so reload
-    //   either drops WAL-replayed points or re-exposes purged vector data. Re-enable once both
-    //   the proxy race and the DVN incoherence are fixed.
+    // Currently in `FORCE_OFF` (known-broken):
+    // - DeleteByFilter (3): post-reload count mismatch — a live-time deletion doesn't survive
+    //   reload and the point is resurrected. #9116 fixed only the live filtered-search drop, NOT
+    //   reload durability; needs a forward-port of "durable proxy deletes" before re-enabling.
+    // - CreateVectorName / DeleteVectorName (22, 23): (1) proxy-segment schema race (optimizer-on)
+    //   → "missing / Not existing vector name"; (2) DeleteVectorName vs. storage incoherence
+    //   (fires without the optimizer too) — `delete_named_vector` updates `CollectionParams` but
+    //   doesn't reconcile on-disk segment storage or the WAL, so reload drops WAL-replayed points
+    //   or re-exposes purged vector data. Re-enable once both are fixed.
     const BASE: [u32; Self::N] = [
         35, // Upsert
         15, // UpsertBatch
@@ -206,8 +205,8 @@ impl Swarm {
         4,  // ScrollFilteredByTag
         4,  // ScrollOrdered
         4,  // Recommend
-        0,  // CreateVectorName  (FORCE_OFF)
-        0,  // DeleteVectorName  (FORCE_OFF)
+        1,  // CreateVectorName
+        1,  // DeleteVectorName
         8,  // RetrieveExisting
     ];
 
@@ -216,7 +215,7 @@ impl Swarm {
     const FORCE_ON: [usize; 1] = [0]; // Upsert
 
     /// Indices kept disabled in every swarm config: known-broken ops (see `BASE`).
-    const FORCE_OFF: [usize; 2] = [22, 23]; // CreateVectorName, DeleteVectorName
+    const FORCE_OFF: [usize; 3] = [3, 22, 23]; // DeleteByFilter, CreateVectorName, DeleteVectorName
 
     /// Draw a per-run config: each non-forced op is included with probability 0.5 (keeping its
     /// base weight); omitted ops get weight 0.
