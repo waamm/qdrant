@@ -157,6 +157,88 @@ pub(super) async fn apply_clear_payload(
     }
 }
 
+pub(super) async fn apply_set_payload_by_filter(
+    collection: &Collection,
+    model: &mut Model,
+    num: i64,
+    payload: &Payload,
+) {
+    let op = CollectionUpdateOperations::PayloadOperation(PayloadOps::SetPayload(SetPayloadOp {
+        payload: payload.clone(),
+        points: None,
+        filter: Some(match_num_filter(num)),
+        key: None,
+    }));
+    apply_update(collection, op, "set payload by filter").await;
+    for entry in model.values_mut() {
+        if num_matches(&entry.payload, num) {
+            for (k, v) in &payload.0 {
+                entry.payload.0.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+pub(super) async fn apply_overwrite_payload_by_filter(
+    collection: &Collection,
+    model: &mut Model,
+    num: i64,
+    payload: &Payload,
+) {
+    let op =
+        CollectionUpdateOperations::PayloadOperation(PayloadOps::OverwritePayload(SetPayloadOp {
+            payload: payload.clone(),
+            points: None,
+            filter: Some(match_num_filter(num)),
+            key: None,
+        }));
+    apply_update(collection, op, "overwrite payload by filter").await;
+    for entry in model.values_mut() {
+        if num_matches(&entry.payload, num) {
+            entry.payload = payload.clone();
+        }
+    }
+}
+
+pub(super) async fn apply_delete_payload_by_filter(
+    collection: &Collection,
+    model: &mut Model,
+    num: i64,
+    keys: &[JsonPath],
+) {
+    let op =
+        CollectionUpdateOperations::PayloadOperation(PayloadOps::DeletePayload(DeletePayloadOp {
+            keys: keys.to_vec(),
+            points: None,
+            filter: Some(match_num_filter(num)),
+        }));
+    apply_update(collection, op, "delete payload by filter").await;
+    // Snapshot which points match BEFORE mutating, since deleting `num` would change matches.
+    for entry in model.values_mut() {
+        if num_matches(&entry.payload, num) {
+            for k in keys {
+                entry.payload.0.remove(&k.to_string());
+            }
+        }
+    }
+}
+
+pub(super) async fn apply_clear_payload_by_filter(
+    collection: &Collection,
+    model: &mut Model,
+    num: i64,
+) {
+    let op = CollectionUpdateOperations::PayloadOperation(PayloadOps::ClearPayloadByFilter(
+        match_num_filter(num),
+    ));
+    apply_update(collection, op, "clear payload by filter").await;
+    for entry in model.values_mut() {
+        if num_matches(&entry.payload, num) {
+            entry.payload = Payload::default();
+        }
+    }
+}
+
 pub(super) async fn apply_create_index(
     collection: &Collection,
     field: &JsonPath,

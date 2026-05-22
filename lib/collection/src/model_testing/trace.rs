@@ -259,6 +259,13 @@ fn op_payload(op: &Op) -> Value {
         }),
         Op::CreateVectorName { name, .. } => json!({ "name": name }),
         Op::DeleteVectorName(name) => json!({ "name": name }),
+        Op::SetPayloadByFilter { num, .. } => json!({ "num": num }),
+        Op::OverwritePayloadByFilter { num, .. } => json!({ "num": num }),
+        Op::DeletePayloadByFilter { num, keys } => json!({
+            "num": num,
+            "keys": keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
+        }),
+        Op::ClearPayloadByFilter(num) => json!({ "num": num }),
     }
 }
 

@@ -115,6 +115,18 @@ pub(super) async fn apply(
         Op::DeleteVectorName(name) => {
             writes::apply_delete_vector_name(collection, model, active, name).await
         }
+        Op::SetPayloadByFilter { num, payload } => {
+            writes::apply_set_payload_by_filter(collection, model, *num, payload).await
+        }
+        Op::OverwritePayloadByFilter { num, payload } => {
+            writes::apply_overwrite_payload_by_filter(collection, model, *num, payload).await
+        }
+        Op::DeletePayloadByFilter { num, keys } => {
+            writes::apply_delete_payload_by_filter(collection, model, *num, keys).await
+        }
+        Op::ClearPayloadByFilter(num) => {
+            writes::apply_clear_payload_by_filter(collection, model, *num).await
+        }
     }
 }
 

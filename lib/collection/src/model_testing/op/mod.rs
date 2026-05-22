@@ -119,6 +119,25 @@ pub(super) enum Op {
     /// name. At least one name must remain active; the random selector skips this op when
     /// the active set has only one entry.
     DeleteVectorName(VectorNameBuf),
+    /// Merge `payload` into every point matching `num == X` (filter-driven `SetPayload`).
+    SetPayloadByFilter {
+        num: i64,
+        payload: Payload,
+    },
+    /// Replace the whole payload of every point matching `num == X` (filter-driven
+    /// `OverwritePayload`).
+    OverwritePayloadByFilter {
+        num: i64,
+        payload: Payload,
+    },
+    /// Delete `keys` from the payload of every point matching `num == X` (filter-driven
+    /// `DeletePayload`).
+    DeletePayloadByFilter {
+        num: i64,
+        keys: Vec<JsonPath>,
+    },
+    /// Clear all payload from every point matching `num == X` (filter-driven `ClearPayload`).
+    ClearPayloadByFilter(i64),
 }
 
 /// Per-point named-vector payload — used by Upsert/UpsertBatch/UpdateVectors/UpsertConditional.
@@ -137,7 +156,7 @@ pub(super) struct Swarm {
 }
 
 impl Swarm {
-    const N: usize = 25;
+    const N: usize = 29;
 
     /// Op names, aligned 1:1 with `BASE` and the `match` arms in `Op::random`.
     const NAMES: [&'static str; Self::N] = [
@@ -166,6 +185,10 @@ impl Swarm {
         "CreateVectorName",
         "DeleteVectorName",
         "RetrieveExisting",
+        "SetPayloadByFilter",
+        "OverwritePayloadByFilter",
+        "DeletePayloadByFilter",
+        "ClearPayloadByFilter",
     ];
 
     /// Each op's *natural* relative weight — the default distribution before swarm masking.
@@ -208,6 +231,10 @@ impl Swarm {
         1,  // CreateVectorName
         1,  // DeleteVectorName
         8,  // RetrieveExisting
+        4,  // SetPayloadByFilter
+        3,  // OverwritePayloadByFilter
+        3,  // DeletePayloadByFilter
+        3,  // ClearPayloadByFilter
     ];
 
     /// Indices kept enabled in every swarm config: without a way to insert points the run can't
@@ -428,6 +455,19 @@ impl Op {
                 };
                 Op::RetrieveExisting(ids)
             }
+            25 => Op::SetPayloadByFilter {
+                num: random_num(rng),
+                payload: random_payload(rng),
+            },
+            26 => Op::OverwritePayloadByFilter {
+                num: random_num(rng),
+                payload: random_payload(rng),
+            },
+            27 => Op::DeletePayloadByFilter {
+                num: random_num(rng),
+                keys: random_payload_keys(rng),
+            },
+            28 => Op::ClearPayloadByFilter(random_num(rng)),
             n => panic!("unexpected op index {n}"),
         }
     }
@@ -461,6 +501,10 @@ impl Op {
             Op::Recommend { .. } => "Recommend",
             Op::CreateVectorName { .. } => "CreateVectorName",
             Op::DeleteVectorName(_) => "DeleteVectorName",
+            Op::SetPayloadByFilter { .. } => "SetPayloadByFilter",
+            Op::OverwritePayloadByFilter { .. } => "OverwritePayloadByFilter",
+            Op::DeletePayloadByFilter { .. } => "DeletePayloadByFilter",
+            Op::ClearPayloadByFilter(_) => "ClearPayloadByFilter",
         }
     }
 }
