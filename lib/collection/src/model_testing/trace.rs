@@ -99,6 +99,16 @@ impl Trace {
         }));
     }
 
+    /// Records the swarm-testing config: the ops enabled for this run (a random subset; the
+    /// rest are disabled for the whole run). Logged separately from the header so a failing run
+    /// shows exactly which features were in play.
+    pub(super) fn swarm(&mut self, enabled_ops: &[&str]) {
+        self.write(&json!({
+            "kind": "Swarm",
+            "enabled_ops": enabled_ops,
+        }));
+    }
+
     pub(super) fn op(&mut self, tick: usize, op: &Op) {
         // Insert `op` and `kind` first so they lead every line — agents and humans
         // scanning the trace identify the event from the leftmost fields.

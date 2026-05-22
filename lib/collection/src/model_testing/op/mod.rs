@@ -124,99 +124,145 @@ pub(super) enum Op {
 /// Per-point named-vector payload — used by Upsert/UpsertBatch/UpdateVectors/UpsertConditional.
 pub(super) type NamedVectors = std::collections::BTreeMap<VectorNameBuf, VectorValue>;
 
+/// Per-run workload selection in the sense of Groce et al., "Swarm Testing" (ISSTA 2012):
+/// rather than enabling every op in every run under one fixed distribution, each run draws a
+/// random *subset* of ops to enable (omitted ops get weight 0). Omitting features for a whole
+/// run surfaces bugs the uniform mix suppresses — e.g. a run that never deletes lets segments
+/// grow and stresses reload, while a delete-heavy run stresses tombstones and `deleted_mask`.
+///
+/// The config is drawn from the seeded rng once before the op loop, so a seed reproduces both
+/// the swarm config and the op stream. The enabled set is logged to the trace as a `Swarm` line.
+pub(super) struct Swarm {
+    weights: [u32; Self::N],
+}
+
+impl Swarm {
+    const N: usize = 25;
+
+    /// Op names, aligned 1:1 with `BASE` and the `match` arms in `Op::random`.
+    const NAMES: [&'static str; Self::N] = [
+        "Upsert",
+        "UpsertBatch",
+        "Delete",
+        "DeleteByFilter",
+        "SetPayload",
+        "OverwritePayload",
+        "DeletePayload",
+        "ClearPayload",
+        "CreateIndex",
+        "DropIndex",
+        "RetrieveRandom",
+        "CountByNum",
+        "Search",
+        "UpsertConditional",
+        "UpdateVectors",
+        "DeleteVectors",
+        "DeleteVectorsByFilter",
+        "ScrollFilteredByNum",
+        "CountByTag",
+        "ScrollFilteredByTag",
+        "ScrollOrdered",
+        "Recommend",
+        "CreateVectorName",
+        "DeleteVectorName",
+        "RetrieveExisting",
+    ];
+
+    /// Base relative weights — the default distribution before swarm masking.
+    //
+    // DeleteByFilter (index 3, weight 3): known to fail with the optimizer running —
+    //   (1) `debug_assert!` in proxy/optimize index-change handling, and (2) post-reload count
+    //   mismatch where a live-time deletion didn't survive WAL replay. Addressed by #9116
+    //   (proxy `deleted_mask` race). Kept enabled to exercise both optimizer-on and
+    //   `--disable-optimizer` paths.
+    //
+    // CreateVectorName / DeleteVectorName (indices 22, 23, weight 0): disabled via `FORCE_OFF`.
+    //   (1) Proxy-segment race (optimizer-on): segments rotated before they have the new vector
+    //   schema → "missing vector name" / "Not existing vector name". (2) DeleteVectorName vs.
+    //   storage incoherence (fires without the optimizer too): `delete_named_vector` updates
+    //   `CollectionParams` but doesn't reconcile on-disk segment storage or the WAL, so reload
+    //   either drops WAL-replayed points or re-exposes purged vector data. Re-enable once both
+    //   the proxy race and the DVN incoherence are fixed.
+    const BASE: [u32; Self::N] = [
+        35, // Upsert
+        15, // UpsertBatch
+        12, // Delete
+        3,  // DeleteByFilter
+        8,  // SetPayload
+        5,  // OverwritePayload
+        5,  // DeletePayload
+        4,  // ClearPayload
+        3,  // CreateIndex
+        2,  // DropIndex
+        4,  // RetrieveRandom
+        4,  // CountByNum
+        6,  // Search
+        5,  // UpsertConditional
+        5,  // UpdateVectors
+        4,  // DeleteVectors
+        3,  // DeleteVectorsByFilter
+        5,  // ScrollFilteredByNum
+        4,  // CountByTag
+        4,  // ScrollFilteredByTag
+        4,  // ScrollOrdered
+        4,  // Recommend
+        0,  // CreateVectorName  (FORCE_OFF)
+        0,  // DeleteVectorName  (FORCE_OFF)
+        8,  // RetrieveExisting
+    ];
+
+    /// Indices kept enabled in every swarm config: without a way to insert points the run can't
+    /// make progress and most ops degrade to no-ops.
+    const FORCE_ON: [usize; 1] = [0]; // Upsert
+
+    /// Indices kept disabled in every swarm config: known-broken ops (see `BASE`).
+    const FORCE_OFF: [usize; 2] = [22, 23]; // CreateVectorName, DeleteVectorName
+
+    /// Draw a per-run config: each non-forced op is included with probability 0.5 (keeping its
+    /// base weight); omitted ops get weight 0.
+    pub(super) fn random(rng: &mut impl Rng) -> Self {
+        let mut weights = Self::BASE;
+        for (i, w) in weights.iter_mut().enumerate() {
+            // Short-circuit order matters: `random_bool` is only drawn for non-forced ops, so
+            // the rng-draw count stays fixed (one per swarmable op) regardless of the forced
+            // sets — keeping a given seed reproducible.
+            let disable = Self::FORCE_OFF.contains(&i)
+                || (!Self::FORCE_ON.contains(&i) && !rng.random_bool(0.5));
+            if disable {
+                *w = 0;
+            }
+        }
+        Self { weights }
+    }
+
+    /// Names of the ops enabled (nonzero weight) in this config, for the trace `Swarm` line.
+    pub(super) fn enabled_ops(&self) -> Vec<&'static str> {
+        Self::NAMES
+            .iter()
+            .zip(self.weights)
+            .filter(|(_, w)| *w > 0)
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    fn distribution(&self) -> WeightedIndex<u32> {
+        // FORCE_ON guarantees a nonzero total weight.
+        WeightedIndex::new(self.weights).expect("swarm config has at least one enabled op")
+    }
+}
+
 impl Op {
     pub(super) fn random(
         rng: &mut impl Rng,
         model: &Model,
         active: &BTreeSet<VectorNameBuf>,
         id_pool: u64,
+        swarm: &Swarm,
     ) -> Self {
-        // The weight at index N below MUST line up with the `match workload.sample(rng) { N => ... }`
-        // arm further down. Adding a new op? Append at the END of both — never insert in the
-        // middle, or every arm after the insertion silently fires the wrong handler.
-        let workload = WeightedIndex::new([
-            35, // Upsert
-            15, // UpsertBatch
-            12, // Delete
-            // DeleteByFilter — known to fail with the optimizer running:
-            //   1. `debug_assert!` panic at `segment/read_view/search.rs:145` — search returns
-            //      an internal_id that is no longer in the wrapped segment's id_tracker.
-            //   2. Post-reload count mismatch — the reloaded collection has more points than
-            //      the model, suggesting some live-time deletions didn't survive WAL replay.
-            //
-            // Root cause: `ProxySegment::new` (proxy_segment/mod.rs:48-77) snapshots the
-            // wrapped segment's `deleted_mask` BEFORE the segment-holder write lock is taken
-            // (optimize.rs:728-753). Deletes landing in that window mutate the wrapped
-            // id_tracker directly while the proxy's snapshot stays stale.
-            //
-            // Enabled with weight 3 so it can be exercised under `--disable-optimizer` to
-            // confirm the non-optimizer paths are clean. Expect failures in the default
-            // (optimizer-enabled) mode until the proxy-construction race is fixed.
-            3, // DeleteByFilter
-            8, // SetPayload
-            5, // OverwritePayload
-            5, // DeletePayload
-            4, // ClearPayload
-            3, // CreateIndex
-            2, // DropIndex
-            // `Retrieve` (pool-sampled IDs) covers the "engine and model agree on missing IDs"
-            // case — most requested IDs won't be in the model so it's mostly a membership check
-            // with the occasional strong per-id equality assertion. Paired with `RetrieveExisting`
-            // (index 24) which samples IDs from the model so every requested ID hits the
-            // full vectors+payload equality path. Together they replace the per-op count_all
-            // check that was removed for throughput.
-            4, // Retrieve
-            4, // CountByNum
-            6, // Search
-            5, // UpsertConditional
-            5, // UpdateVectors
-            4, // DeleteVectors
-            3, // DeleteVectorsByFilter
-            5, // ScrollFilteredByNum
-            4, // CountByTag
-            4, // ScrollFilteredByTag
-            4, // ScrollOrdered
-            4, // Recommend
-            // CreateVectorName / DeleteVectorName — known to fail in TWO independent ways:
-            //
-            // (1) Proxy-segment race (optimizer-on only): the optimizer rotates segments
-            //     while some don't yet have the new vector schema. Symptoms:
-            //       - "Cannot update from other segment because it is missing vector name X"
-            //         in the background optimizer log.
-            //       - Search fails with "Not existing vector name error: X" when the
-            //         request reaches a segment that hasn't received the CreateVectorName
-            //         op yet.
-            //     Root cause is the same `ProxySegment::new` window as DeleteByFilter above:
-            //     `create_named_vector` uses `WaitUntil::Wal` followed by
-            //     `recreate_optimizers_blocking()`; the WAL-only wait returns before segments
-            //     are guaranteed to have the new schema.
-            //
-            // (2) DeleteVectorName-vs-storage incoherence (fires WITHOUT the optimizer too):
-            //     `delete_named_vector` updates the persisted `CollectionParams` but does NOT
-            //     fully reconcile the on-disk segment storage or the WAL. This produces two
-            //     reload-time symptoms:
-            //       (a) Historical Upserts in unflushed WAL fail replay with "Wrong input:
-            //           Not existing vector name error: X" and the entire point is dropped.
-            //       (b) Flushed segments retain storage for the deleted vector name; on
-            //           reload, the data is exposed against a CollectionParams that no
-            //           longer lists the name, so per-point vector content diverges from
-            //           the model (the model removed the vector, the engine still has it).
-            //     A standalone reproducer for (a) lives on the
-            //     `delete-vector-name-wal-replay-repro` branch. Fix needs replay-tolerance
-            //     PLUS durable segment-level purge on DVN.
-            //
-            // `CreateVectorName` alone is clean under `--disable-optimizer`, but with
-            // `DeleteVectorName` disabled it has nothing meaningful to exercise — every
-            // Create just accumulates schema state with no cleanup path. Both are kept at
-            // weight 0 so the soak runs cleanly while the engine-side issues are open.
-            // Re-enable (e.g. weight 1 each) once the proxy race AND the DVN incoherence
-            // are fixed, or to specifically test those paths.
-            0, // CreateVectorName
-            0, // DeleteVectorName
-            8, // RetrieveExisting (IDs guaranteed to be in the model → every requested
-               // ID exercises the full per-id vectors+payload equality check)
-        ])
-        .unwrap();
+        // The op at index N below MUST line up with `Swarm::BASE`/`Swarm::NAMES` at the same
+        // index. Adding a new op? Append at the END of all three — never insert in the middle,
+        // or every arm after the insertion silently fires the wrong handler.
+        let workload = swarm.distribution();
 
         match workload.sample(rng) {
             0 => {
